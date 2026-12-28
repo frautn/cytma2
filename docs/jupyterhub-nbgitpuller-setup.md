@@ -106,7 +106,7 @@ allow a whole GitHub organization/team instead of an explicit allowlist —
 see the [GitHubOAuthenticator docs](https://github.com/jupyterhub/oauthenticator) for
 `allowed_organizations` / `allowed_project_ids`-style options if useful.
 
-## 5. Make the pulled content read-only (nudge students to copy before editing)
+## 5. (Optional) Make the pulled content read-only (nudge students to copy before editing)
 
 ### Why this is needed
 
@@ -491,14 +491,17 @@ source is sent to Open WebUI and any model provider it uses. Confirm that
 this is permitted by your course's privacy policy; student content and model
 responses are untrusted. Limit access to the database and logs.
 
-The bridge expects the working copy at
-`~/MecanicaAnaliticaComputacional/source/{assignment}/`, with notebook
-paths matching the submission. Check this for each course: nbgrader's fetch
-location depends on Jupyter's root directory. Section 5 locks Git-tracked
-course files; the bridge refuses read-only notebooks and must target editable
-working copies, not the tracked teaching materials. Missing notebooks,
-symlinks, permission errors, oversized submissions, and API errors are
-reported in the service logs and retried.
+The instructor stores assignment source files at
+`MecanicaAnaliticaComputacional/source/{assignment}/`, but nbgrader fetch
+copies the assignment to each student's editable working copy at
+`~/{assignment}/` in this setup. Set `assignment_path` in the bridge config
+to `"{assignment}"`; the notebook paths appended to it must match the relative
+paths in the submission. Check this mapping for each course because nbgrader's
+fetch location depends on Jupyter's root directory. Section 5 locks
+Git-tracked course files; the bridge refuses read-only notebooks and must
+target editable working copies, not the tracked teaching materials. Missing
+notebooks, symlinks, permission errors, oversized submissions, and API errors
+are reported in the service logs and retried.
 
 The bridge reads the current on-disk notebook and atomically replaces it with
 a version containing feedback. Unsaved editor changes are not included, and
@@ -527,7 +530,7 @@ mode `0600`. Replace the URL and model ID with actual values:
 {
   "exchange_root": "/srv/nbgrader/exchange",
   "course_id": "MecanicaAnaliticaComputacional",
-  "assignment_path": "MecanicaAnaliticaComputacional/source/{assignment}",
+  "assignment_path": "{assignment}",
   "database": "/var/lib/nbgrader-submission-bridge/attempts.sqlite3",
   "open_webui_url": "https://YOUR-OPEN-WEBUI-HOST",
   "api_key_file": "/etc/nbgrader-submission-bridge/api-key",
