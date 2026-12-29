@@ -478,18 +478,25 @@ subsequent cache copy fails; such an attempt can still be processed.
 
 Each notebook is sent separately to the configured model. Saved outputs are
 excluded, and the prompt states that the notebook was not executed. The
-bridge retries failures, saves model responses before delivery, and marks
+bridge uses each student's Open WebUI key and maintains one saved conversation
+per student and assignment. It calls the completions API and separately saves
+each prompt and response in that conversation. Previous turns are included in
+later requests, so conversations grow and may eventually exceed the model's
+context limit or the bridge's 20 MB API response limit. Students need not log
+in to Open WebUI; feedback is delivered to their notebooks.
+
+The bridge retries failures, saves model responses before delivery, and marks
 feedback cells so a delivery retry does not append duplicates. Older queued
 attempts block newer attempts for the same student and assignment when they
 fail. A request that succeeds remotely but loses its response may be sent
-again. The bridge cannot recover a submission deleted before it was captured,
+again; a lost response when creating a conversation can leave an unused empty
+chat. The bridge cannot recover a submission deleted before it was captured,
 and does not guarantee chronological delivery for attempts discovered late.
 
-The shared Open WebUI key identifies one account for all students; it does
-not create student-owned chats or provide per-student attribution. Notebook
-source is sent to Open WebUI and any model provider it uses. Confirm that
-this is permitted by your course's privacy policy; student content and model
-responses are untrusted. Limit access to the database and logs.
+Notebook source is stored in the student's Open WebUI chat and sent to any
+model provider it uses. Confirm that this is permitted by your course's
+privacy policy; student content and model responses are untrusted. Limit
+access to the database and logs.
 
 The instructor stores assignment source files at
 `MecanicaAnaliticaComputacional/source/{assignment}/`, but nbgrader fetch
@@ -521,10 +528,22 @@ sudo -A /opt/nbgrader-submission-bridge/venv/bin/pip install -r submission_bridg
 sudo -A install -d -o root -g root -m 700 /etc/nbgrader-submission-bridge /var/lib/nbgrader-submission-bridge
 ```
 
-Create `/etc/nbgrader-submission-bridge/api-key` containing only the shared
-Open WebUI API key; make it root-owned with mode `0600`. Create the following
-root-owned config at `/etc/nbgrader-submission-bridge/config.json`, also
-mode `0600`. Replace the URL and model ID with actual values:
+For each student, an Open WebUI administrator must provision that student's
+API key and put it in a separate root-owned file, mode `0600`, under a
+root-only directory such as `/etc/nbgrader-submission-bridge/keys/`. Each
+file contains only its key. Enable API keys and grant the student accounts
+permission to use them, the assigned model, and saved chats. Rotating a key
+invalidates the previous key for that account. Student accounts also need
+permission to delete chats: after a key rotation the bridge verifies the new
+key by creating and deleting an empty chat before reading the existing one.
+
+Create the following root-owned config at
+`/etc/nbgrader-submission-bridge/config.json`, mode `0600`. Map each
+nbgrader student ID (the local Unix account name) to the corresponding Open
+WebUI user ID and key file. Obtain and verify the Open WebUI user IDs as an
+administrator; an incorrect mapping can expose student work. The bridge
+checks the chat owner against the configured user ID before sending notebook
+source. Replace the example values:
 
 ```json
 {
@@ -533,17 +552,31 @@ mode `0600`. Replace the URL and model ID with actual values:
   "assignment_path": "{assignment}",
   "database": "/var/lib/nbgrader-submission-bridge/attempts.sqlite3",
   "open_webui_url": "https://YOUR-OPEN-WEBUI-HOST",
-  "api_key_file": "/etc/nbgrader-submission-bridge/api-key",
+  "students": {
+    "student1": {
+      "user_id": "OPEN-WEBUI-USER-ID",
+      "api_key_file": "/etc/nbgrader-submission-bridge/keys/student1"
+    }
+  },
   "models": {"Assignment1": "YOUR-MODEL-ID"},
   "scan_seconds": 30
 }
 ```
 
 Use an HTTPS URL with a certificate trusted by the host. Add an explicit
-model mapping for every assignment; missing mappings fail visibly. The
+model mapping for every assignment and an account mapping for every student;
+missing mappings fail visibly. API-key endpoint restrictions, if enabled,
+must allow `/api/chat/completions` and `/api/v1/chats`. The
 database directory must be root-owned and mode `0700`. Keep the code,
 virtual environment, configuration, key, database, and their parent
-directories protected from student writes.
+directories protected from student writes. Keys are read when processing
+each notebook, so replace a rotated key in its file before retrying.
+
+When upgrading from the shared-key bridge, finish pending responses with the
+old version first. The new bridge refuses to start if an existing pending
+attempt already contains a response from the old version. Back up the bridge
+database before upgrading; existing completed attempts are not added to the
+new conversations.
 
 Create `/etc/systemd/system/nbgrader-submission-bridge.service`:
 

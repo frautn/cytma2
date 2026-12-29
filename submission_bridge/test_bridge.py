@@ -73,13 +73,20 @@ class BridgeTests(unittest.TestCase):
         account = SimpleNamespace(
             pw_uid=self.account.pw_uid, pw_gid=self.account.pw_gid, pw_dir=str(home)
         )
-        config = {"assignment_path": "course/{assignment}"}
+        config = {
+            "assignment_path": "course/{assignment}",
+            "students": {self.account.pw_name: {"api_key_file": "key"}},
+            "models": {"Assignment1": "model"},
+        }
         with patch.object(bridge, "student_account", return_value=account), \
+             patch.object(bridge, "load_key", return_value="key"), \
+             patch.object(bridge, "conversation", return_value={}), \
+             patch.object(bridge, "save_turn"), \
              patch.object(bridge, "request_feedback", return_value="Useful feedback") as request:
-            bridge.process_pending(self.db, config, "key")
+            bridge.process_pending(self.db, config)
             self.db.execute("UPDATE attempts SET completed = 0 WHERE name = ?", (name,))
             self.db.commit()
-            bridge.process_pending(self.db, config, "key")
+            bridge.process_pending(self.db, config)
         result = nbformat.read(target / "work.ipynb", as_version=4)
         self.assertEqual([cell.source for cell in result.cells], ["new local edit", "Useful feedback"])
         self.assertEqual(request.call_count, 1)
@@ -88,9 +95,15 @@ class BridgeTests(unittest.TestCase):
         self.submission()
         self.submission("2026-01-01 12:00:01.000000 UTC")
         bridge.discover(self.db, str(self.inbound))
-        with patch.object(bridge, "request_feedback", side_effect=RuntimeError("unavailable")) as request:
+        config = {
+            "assignment_path": "{assignment}",
+            "students": {self.account.pw_name: {"api_key_file": "key"}},
+        }
+        with patch.object(bridge, "load_key", return_value="key"), \
+             patch.object(bridge, "conversation", return_value={}), \
+             patch.object(bridge, "request_feedback", side_effect=RuntimeError("unavailable")) as request:
             with self.assertLogs("submission_bridge", level="ERROR"):
-                bridge.process_pending(self.db, {"assignment_path": "{assignment}"}, "key")
+                bridge.process_pending(self.db, config)
         self.assertEqual(request.call_count, 1)
         self.assertEqual(self.db.execute("SELECT sum(completed) FROM attempts").fetchone()[0], 0)
 
@@ -154,14 +167,169 @@ class BridgeTests(unittest.TestCase):
             "models": {"Assignment1": "course-model"},
         }
         cells = [{"cell_type": "code", "source": "print(1)"}]
-        with patch.object(bridge.requests, "post", return_value=Response()) as post:
-            result = bridge.request_feedback(config, "secret", "Assignment1", "work.ipynb", cells)
+        chat = {"chat": {"history": {"messages": {}, "currentId": None}}}
+        with patch.object(bridge.requests, "request", return_value=Response()) as post:
+            result = bridge.request_feedback(config, "secret", "Assignment1", "work.ipynb", cells, chat)
         self.assertEqual(result, "feedback")
-        self.assertEqual(post.call_args.args[0], "https://example.test/api/chat/completions")
+        self.assertEqual(post.call_args.args[:2], ("POST", "https://example.test/api/chat/completions"))
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["model"], "course-model")
         self.assertEqual(json.loads(payload["messages"][1]["content"])["cells"], cells)
         self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
+    def test_student_conversation_is_owned_and_reused(self):
+        config = {"students": {"alice": {"user_id": "ow-alice"}, "bob": {"user_id": "ow-bob"}}}
+        alice_chat = {"id": "chat-a", "user_id": "ow-alice"}
+        bob_chat = {"id": "chat-b", "user_id": "ow-bob"}
+        with patch.object(bridge, "api_request", side_effect=[alice_chat, bob_chat, alice_chat]) as api:
+            bridge.conversation(self.db, config, "alice-key", "alice", "Assignment1")
+            bridge.conversation(self.db, config, "bob-key", "bob", "Assignment1")
+            bridge.conversation(self.db, config, "alice-key", "alice", "Assignment1")
+        self.assertEqual(api.call_args_list[0].args[1], "alice-key")
+        self.assertEqual(api.call_args_list[1].args[1], "bob-key")
+        self.assertEqual(api.call_args_list[2].args[2:4], ("GET", "/api/v1/chats/chat-a"))
+
+    def test_rejects_key_for_wrong_open_webui_user(self):
+        config = {"students": {"alice": {"user_id": "ow-alice"}}}
+        with patch.object(bridge, "api_request", side_effect=[{"id": "chat-b", "user_id": "ow-bob"}, True]):
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                bridge.conversation(self.db, config, "wrong-key", "alice", "Assignment1")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM conversations").fetchone()[0], 0)
+
+    def test_rotated_key_must_belong_to_student_even_if_it_can_read_chat(self):
+        config = {"students": {"alice": {"user_id": "ow-alice"}}}
+        with patch.object(bridge, "api_request", return_value={"id": "chat-a", "user_id": "ow-alice"}):
+            bridge.conversation(self.db, config, "alice-key", "alice", "Assignment1")
+        with patch.object(bridge, "api_request", side_effect=[
+            {"id": "probe", "user_id": "ow-admin"}, True,
+        ]) as api:
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                bridge.conversation(self.db, config, "admin-key", "alice", "Assignment1")
+        self.assertEqual(api.call_args_list[-1].args[2:4], ("DELETE", "/api/v1/chats/probe"))
+
+    def test_rotated_student_key_is_verified_before_reading_existing_chat(self):
+        config = {"students": {"alice": {"user_id": "ow-alice"}}}
+        chat = {"id": "chat-a", "user_id": "ow-alice"}
+        with patch.object(bridge, "api_request", return_value=chat):
+            bridge.conversation(self.db, config, "old-key", "alice", "Assignment1")
+        with patch.object(bridge, "api_request", side_effect=[
+            {"id": "probe", "user_id": "ow-alice"}, True, chat, chat,
+        ]) as api:
+            bridge.conversation(self.db, config, "new-key", "alice", "Assignment1")
+            bridge.conversation(self.db, config, "new-key", "alice", "Assignment1")
+        self.assertEqual([call.args[2] for call in api.call_args_list], ["POST", "DELETE", "GET", "GET"])
+
+    def test_save_turn_is_retry_safe_and_preserves_chat_history(self):
+        chat = {"id": "chat-a", "user_id": "ow-alice", "chat": {"history": {
+            "currentId": "previous",
+            "messages": {"previous": {"id": "previous", "role": "assistant", "content": "old",
+                                      "parentId": None, "childrenIds": []}},
+        }}}
+        def save(config, key, method, path, payload):
+            history = payload["chat"]["history"]
+            chat["chat"]["history"]["messages"].update(history["messages"])
+            chat["chat"]["history"]["currentId"] = history["currentId"]
+            return chat
+
+        cells = [{"cell_type": "code", "source": "print(1)"}]
+        with patch.object(bridge, "api_request", side_effect=save) as api:
+            bridge.save_turn({}, "key", chat, "attempt", "work.ipynb", cells, "feedback", "model")
+            bridge.save_turn({}, "key", chat, "attempt", "work.ipynb", cells, "feedback", "model")
+        self.assertEqual(api.call_count, 1)
+        messages = bridge.conversation_messages(chat)
+        self.assertEqual([message["content"] for message in messages],
+                         ["old", json.dumps({"notebook": "work.ipynb", "cells": cells}), "feedback"])
+
+    def test_retry_accepts_an_earlier_turn_in_the_current_conversation(self):
+        chat = {"id": "chat-a", "user_id": "ow-alice", "chat": {"history": {
+            "currentId": None, "messages": {},
+        }}}
+        def save(config, key, method, path, payload):
+            history = payload["chat"]["history"]
+            chat["chat"]["history"]["messages"].update(history["messages"])
+            chat["chat"]["history"]["currentId"] = history["currentId"]
+            return chat
+
+        with patch.object(bridge, "api_request", side_effect=save) as api:
+            bridge.save_turn({}, "key", chat, "attempt", "first.ipynb", [], "first", "model")
+            bridge.save_turn({}, "key", chat, "attempt", "second.ipynb", [], "second", "model")
+            bridge.save_turn({}, "key", chat, "attempt", "first.ipynb", [], "first", "model")
+        self.assertEqual(api.call_count, 2)
+
+    def test_upgrade_refuses_pending_shared_account_responses(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE attempts (completed INTEGER, responses TEXT)")
+        db.execute("INSERT INTO attempts VALUES (0, ?)", ('{"work.ipynb": "old feedback"}',))
+        with self.assertRaisesRegex(ValueError, "previous bridge"):
+            bridge.initialize_database(db)
+
+    def test_multi_student_chat_retry_and_follow_up(self):
+        config = {
+            "assignment_path": "{assignment}",
+            "models": {"Assignment1": "model"},
+            "students": {
+                "alice": {"user_id": "ow-alice", "api_key_file": "alice-key"},
+                "bob": {"user_id": "ow-bob", "api_key_file": "bob-key"},
+            },
+        }
+        account = SimpleNamespace(pw_uid=42, pw_gid=42, pw_dir="/home/student")
+        for student in ("alice", "bob"):
+            self.db.execute(
+                "INSERT INTO attempts (name, student, assignment, timestamp, uid, home, notebooks) "
+                "VALUES (?, ?, 'Assignment1', '1', 42, '/home/student', ?)",
+                (student + "-attempt", student, json.dumps({"work.ipynb": [
+                    {"cell_type": "code", "source": student + " source"}
+                ]})),
+            )
+        self.db.commit()
+        chats = {}
+        completions = []
+        lost_update = [True]
+
+        def fake_api(config, key, method, path, payload=None):
+            owner = {"alice-key": "ow-alice", "bob-key": "ow-bob"}[key]
+            if path == "/api/v1/chats/new":
+                chat_id = "chat-" + owner
+                chat = {"id": chat_id, "user_id": owner, "chat": payload["chat"]}
+                chats[chat_id] = chat
+                return chat
+            if path == "/api/chat/completions":
+                completions.append((key, payload["messages"]))
+                return {"choices": [{"message": {"content": "feedback"}}]}
+            chat = chats[path.rsplit("/", 1)[-1]]
+            self.assertEqual(chat["user_id"], owner)
+            if method == "POST":
+                history = payload["chat"]["history"]
+                chat["chat"]["history"]["messages"].update(history["messages"])
+                chat["chat"]["history"]["currentId"] = history["currentId"]
+                if key == "alice-key" and lost_update[0]:
+                    lost_update[0] = False
+                    raise RuntimeError("response lost")
+            return chat
+
+        with patch.object(bridge, "student_account", return_value=account), \
+             patch.object(bridge, "load_key", side_effect=lambda path: path), \
+             patch.object(bridge, "api_request", side_effect=fake_api), \
+             patch.object(bridge, "run_worker") as worker:
+            with self.assertLogs("submission_bridge", level="ERROR"):
+                bridge.process_pending(self.db, config)
+            bridge.process_pending(self.db, config)
+            self.db.execute(
+                "INSERT INTO attempts (name, student, assignment, timestamp, uid, home, notebooks) "
+                "VALUES ('alice-second', 'alice', 'Assignment1', '2', 42, '/home/student', ?)",
+                (json.dumps({"work.ipynb": [{"cell_type": "code", "source": "alice follow-up"}]}),),
+            )
+            self.db.commit()
+            bridge.process_pending(self.db, config)
+
+        self.assertEqual(self.db.execute("SELECT sum(completed) FROM attempts").fetchone()[0], 3)
+        self.assertEqual(len(completions), 3)
+        self.assertEqual(worker.call_count, 3)
+        self.assertEqual(len(chats), 2)
+        self.assertIn("alice source", completions[-1][1][1]["content"])
+        self.assertNotIn("bob source", json.dumps(completions[-1][1]))
+        self.assertEqual(len(bridge.conversation_messages(chats["chat-ow-alice"])), 4)
 
 
 if __name__ == "__main__":

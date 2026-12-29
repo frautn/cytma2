@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ import stat
 import subprocess
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -48,15 +51,35 @@ def load_config(path):
         raise ValueError("assignment_path must contain {assignment} exactly once")
     if config.get("scan_seconds", 30) < 1:
         raise ValueError("scan_seconds must be at least one")
-    key_path = config["api_key_file"]
-    key_info = os.stat(key_path, follow_symlinks=False)
-    if not stat.S_ISREG(key_info.st_mode) or key_info.st_uid != 0 or key_info.st_mode & 0o077:
-        raise ValueError("API key file must be root-owned and accessible only to root")
-    with open(key_path, encoding="utf-8") as stream:
-        key = stream.read().strip()
+    if not isinstance(config["students"], dict) or not config["students"]:
+        raise ValueError("students must map student IDs to Open WebUI accounts")
+    user_ids = set()
+    for student, details in config["students"].items():
+        if not isinstance(student, str) or not NAME.fullmatch(student) or student in (".", ".."):
+            raise ValueError("Invalid student ID in configuration")
+        if not isinstance(details, dict) or not isinstance(details.get("user_id"), str) or not details["user_id"]:
+            raise ValueError("Each student must have an Open WebUI user_id")
+        if details["user_id"] in user_ids:
+            raise ValueError("Each student must have a distinct Open WebUI user_id")
+        user_ids.add(details["user_id"])
+        if not isinstance(details.get("api_key_file"), str) or not details["api_key_file"]:
+            raise ValueError("Each student must have an api_key_file")
+    return config
+
+
+def load_key(key_path):
+    fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        key_info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(key_info.st_mode) or key_info.st_uid != 0 or key_info.st_mode & 0o077:
+            raise ValueError("API key file must be root-owned and accessible only to root")
+        key = stream.read(1025)
+    if len(key) > 1024:
+        raise ValueError("API key file is too large")
+    key = key.strip()
     if not key:
         raise ValueError("API key file is empty")
-    return config, key
+    return key
 
 
 def parse_attempt(name):
@@ -111,12 +134,28 @@ def connect_database(path):
 
 
 def initialize_database(db):
+    existing = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations'"
+    ).fetchone()
+    attempts = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attempts'"
+    ).fetchone()
+    if not existing and attempts and db.execute(
+        "SELECT 1 FROM attempts WHERE completed = 0 AND responses != '{}' LIMIT 1"
+    ).fetchone():
+        raise ValueError("Finish pending responses with the previous bridge before upgrading")
     db.execute("""
         CREATE TABLE IF NOT EXISTS attempts (
             name TEXT PRIMARY KEY, student TEXT NOT NULL, assignment TEXT NOT NULL,
             timestamp TEXT NOT NULL, uid INTEGER NOT NULL, home TEXT NOT NULL,
             notebooks TEXT NOT NULL, responses TEXT NOT NULL DEFAULT '{}',
             completed INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS conversations (
+            student TEXT NOT NULL, assignment TEXT NOT NULL, user_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL, key_digest TEXT NOT NULL, PRIMARY KEY (student, assignment)
         )
     """)
     db.commit()
@@ -165,21 +204,10 @@ def discover(db, inbound):
             LOG.error("Cannot capture submission %s: %s", entry.name, exc)
 
 
-def request_feedback(config, key, assignment, notebook, cells):
-    model = config["models"].get(assignment)
-    if not model:
-        raise ValueError(f"No Open WebUI model configured for assignment {assignment}")
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": json.dumps({"notebook": notebook, "cells": cells}, ensure_ascii=False)},
-        ],
-        "stream": False,
-    }
-    url = config["open_webui_url"].rstrip("/") + "/api/chat/completions"
-    with requests.post(
-        url, headers={"Authorization": f"Bearer {key}"}, json=payload,
+def api_request(config, key, method, path, payload=None):
+    url = config["open_webui_url"].rstrip("/") + path
+    with requests.request(
+        method, url, headers={"Authorization": f"Bearer {key}"}, json=payload,
         timeout=(10, 180), allow_redirects=False, stream=True,
     ) as response:
         if not 200 <= response.status_code < 300:
@@ -187,16 +215,153 @@ def request_feedback(config, key, assignment, notebook, cells):
         data = bytearray()
         for chunk in response.iter_content(16_384):
             data.extend(chunk)
-            if len(data) > MAX_RESPONSE_BYTES:
+            if len(data) > 20_000_000:
                 raise ValueError("Open WebUI response exceeds size limit")
-    result = json.loads(data)
+    return json.loads(data)
+
+
+def conversation(db, config, key, student, assignment):
+    details = config["students"][student]
+    key_digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    row = db.execute(
+        "SELECT user_id, chat_id, key_digest FROM conversations WHERE student = ? AND assignment = ?",
+        (student, assignment),
+    ).fetchone()
+    if row:
+        user_id, chat_id, previous_digest = row
+        if user_id != details["user_id"]:
+            raise ValueError("Configured Open WebUI user changed for existing conversation")
+        if key_digest != previous_digest:
+            probe = api_request(config, key, "POST", "/api/v1/chats/new", {
+                "chat": {"title": "Credential verification", "history": {"messages": {}, "currentId": None}}
+            })
+            probe_id = probe["id"]
+            if not isinstance(probe_id, str) or not re.fullmatch(r"[A-Za-z0-9-]+", probe_id):
+                raise ValueError("Invalid Open WebUI chat ID")
+            deleted = api_request(config, key, "DELETE", f"/api/v1/chats/{probe_id}")
+            if deleted is not True:
+                raise ValueError("Could not delete Open WebUI credential verification chat")
+            if probe["user_id"] != user_id:
+                raise ValueError("Open WebUI key does not belong to configured student account")
+            db.execute(
+                "UPDATE conversations SET key_digest = ? WHERE student = ? AND assignment = ?",
+                (key_digest, student, assignment),
+            )
+            db.commit()
+        chat = api_request(config, key, "GET", f"/api/v1/chats/{chat_id}")
+    else:
+        chat = api_request(config, key, "POST", "/api/v1/chats/new", {
+            "chat": {"title": "Assignment feedback", "history": {"messages": {}, "currentId": None}}
+        })
+    chat_id = chat["id"]
+    if not isinstance(chat_id, str) or not re.fullmatch(r"[A-Za-z0-9-]+", chat_id):
+        raise ValueError("Invalid Open WebUI chat ID")
+    if chat["user_id"] != details["user_id"]:
+        if not row:
+            deleted = api_request(config, key, "DELETE", f"/api/v1/chats/{chat_id}")
+            if deleted is not True:
+                raise ValueError("Could not delete incorrectly owned Open WebUI chat")
+        raise ValueError("Open WebUI key does not belong to configured student account")
+    if row and chat_id != row[1]:
+        raise ValueError("Open WebUI returned a different chat")
+    if not row:
+        db.execute(
+            "INSERT INTO conversations (student, assignment, user_id, chat_id, key_digest) VALUES (?, ?, ?, ?, ?)",
+            (student, assignment, details["user_id"], chat_id, key_digest),
+        )
+        db.commit()
+    return chat
+
+
+def conversation_messages(chat):
+    history = chat["chat"]["history"]
+    messages = history["messages"]
+    current = history["currentId"]
+    result = []
+    seen = set()
+    while current is not None:
+        if current in seen:
+            raise ValueError("Open WebUI chat contains a message cycle")
+        seen.add(current)
+        message = messages[current]
+        if message["role"] not in ("user", "assistant") or not isinstance(message["content"], str):
+            raise ValueError("Invalid Open WebUI chat message")
+        result.append({"role": message["role"], "content": message["content"]})
+        current = message["parentId"]
+    result.reverse()
+    return result
+
+
+def request_feedback(config, key, assignment, notebook, cells, chat):
+    model = config["models"].get(assignment)
+    if not model:
+        raise ValueError(f"No Open WebUI model configured for assignment {assignment}")
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": PROMPT},
+            *conversation_messages(chat),
+            {"role": "user", "content": json.dumps({"notebook": notebook, "cells": cells}, ensure_ascii=False)},
+        ],
+        "stream": False,
+    }
+    result = api_request(config, key, "POST", "/api/chat/completions", payload)
     content = result["choices"][0]["message"]["content"]
     if not isinstance(content, str) or not content.strip():
         raise ValueError("Open WebUI returned empty or non-text feedback")
+    if len(content.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        raise ValueError("Open WebUI feedback exceeds size limit")
     return content
 
 
-def process_pending(db, config, key):
+def save_turn(config, key, chat, attempt, notebook, cells, feedback, model):
+    history = chat["chat"]["history"]
+    messages = history["messages"]
+    turn_id = json.dumps([attempt, notebook], ensure_ascii=False)
+    user_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "submission-bridge-user:" + turn_id))
+    assistant_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "submission-bridge-assistant:" + turn_id))
+    content = json.dumps({"notebook": notebook, "cells": cells}, ensure_ascii=False)
+    if user_id in messages or assistant_id in messages:
+        if (user_id not in messages or assistant_id not in messages
+                or messages[user_id].get("content") != content
+                or messages[assistant_id].get("content") != feedback
+                or messages[user_id].get("role") != "user"
+                or messages[assistant_id].get("role") != "assistant"
+                or messages[assistant_id].get("parentId") != user_id):
+            raise ValueError("Saved Open WebUI chat turn does not match submission")
+        current = history["currentId"]
+        seen = set()
+        while current is not None and current != assistant_id:
+            if current in seen:
+                raise ValueError("Open WebUI chat contains a message cycle")
+            seen.add(current)
+            current = messages[current]["parentId"]
+        if current != assistant_id:
+            raise ValueError("Saved Open WebUI chat turn is not in the current conversation")
+        return
+    timestamp = int(time.time())
+    parent = history["currentId"]
+    turn = {
+        user_id: {"id": user_id, "parentId": parent, "childrenIds": [assistant_id],
+                  "role": "user", "content": content, "timestamp": timestamp, "models": [model]},
+        assistant_id: {"id": assistant_id, "parentId": user_id, "childrenIds": [],
+                       "role": "assistant", "content": feedback, "timestamp": timestamp,
+                       "model": model, "done": True},
+    }
+    saved = api_request(config, key, "POST", f"/api/v1/chats/{chat['id']}", {
+        "chat": {"history": {"currentId": assistant_id, "messages": turn}}
+    })
+    saved_messages = saved["chat"]["history"]["messages"]
+    if (saved["user_id"] != chat["user_id"] or saved["id"] != chat["id"]
+            or saved["chat"]["history"]["currentId"] != assistant_id
+            or saved_messages[user_id]["content"] != content
+            or saved_messages[user_id]["parentId"] != parent
+            or saved_messages[assistant_id]["content"] != feedback
+            or saved_messages[assistant_id]["parentId"] != user_id):
+        raise ValueError("Open WebUI did not save the expected chat turn")
+
+
+def process_pending(db, config):
     blocked = set()
     rows = db.execute(
         "SELECT name, student, assignment, uid, home, notebooks, responses FROM attempts "
@@ -214,10 +379,15 @@ def process_pending(db, config, key):
             responses = json.loads(responses_json)
             assignment_path = config["assignment_path"].replace("{assignment}", assignment)
             for notebook, cells in notebooks.items():
+                details = config["students"][student]
+                key = load_key(details["api_key_file"])
+                chat = conversation(db, config, key, student, assignment)
                 if notebook not in responses:
-                    responses[notebook] = request_feedback(config, key, assignment, notebook, cells)
+                    responses[notebook] = request_feedback(config, key, assignment, notebook, cells, chat)
                     db.execute("UPDATE attempts SET responses = ? WHERE name = ?", (json.dumps(responses), name))
                     db.commit()
+                save_turn(config, key, chat, name, notebook, cells, responses[notebook],
+                          config["models"][assignment])
                 run_worker(account, {
                     "operation": "deliver", "home": home, "assignment_path": assignment_path,
                     "notebook": notebook, "attempt": name, "feedback": responses[notebook],
@@ -255,7 +425,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if os.geteuid() != 0:
         parser.error("The bridge must run as root so file operations can run as each student")
-    config, key = load_config(args.config)
+    config = load_config(args.config)
     inbound = Path(config["exchange_root"]) / config["course_id"] / "inbound"
     if not NAME.fullmatch(config["course_id"]) or not inbound.is_dir():
         raise ValueError("Invalid course ID or missing inbound directory")
@@ -269,7 +439,7 @@ def main():
         while True:
             wake.clear()
             discover(db, str(inbound))
-            process_pending(db, config, key)
+            process_pending(db, config)
             wake.wait(config.get("scan_seconds", 30))
     finally:
         observer.stop()
