@@ -16,6 +16,10 @@ from submission_bridge import __main__ as bridge
 from submission_bridge import file_worker
 
 
+def notebook_response(source="updated notebook"):
+    return nbformat.writes(nbformat.v4.new_notebook(cells=[nbformat.v4.new_markdown_cell(source)]))
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -60,7 +64,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM attempts").fetchone()[0], 2)
         self.assertTrue(self.db.execute("SELECT 1 FROM attempts WHERE name = ?", (second,)).fetchone())
 
-    def test_delivery_retry_does_not_repeat_feedback_or_model_call(self):
+    def test_delivery_replaces_working_notebook_and_retry_does_not_repeat_model_call(self):
         name, _ = self.submission()
         bridge.discover(self.db, str(self.inbound))
         home = self.root / "home"
@@ -78,17 +82,21 @@ class BridgeTests(unittest.TestCase):
             "students": {self.account.pw_name: {"api_key_file": "key"}},
             "models": {"Assignment1": "model"},
         }
+        response = notebook_response()
         with patch.object(bridge, "student_account", return_value=account), \
              patch.object(bridge, "load_key", return_value="key"), \
              patch.object(bridge, "conversation", return_value={}), \
              patch.object(bridge, "save_turn"), \
-             patch.object(bridge, "request_feedback", return_value="Useful feedback") as request:
+             patch.object(bridge, "request_notebook", return_value=response) as request:
             bridge.process_pending(self.db, config)
+            self.assertEqual((target / "work.ipynb").read_text(encoding="utf-8"), response)
+            later_edit = notebook_response("edit after delivery")
+            (target / "work.ipynb").write_text(later_edit, encoding="utf-8")
             self.db.execute("UPDATE attempts SET completed = 0 WHERE name = ?", (name,))
             self.db.commit()
             bridge.process_pending(self.db, config)
         result = nbformat.read(target / "work.ipynb", as_version=4)
-        self.assertEqual([cell.source for cell in result.cells], ["new local edit", "Useful feedback"])
+        self.assertEqual([cell.source for cell in result.cells], ["edit after delivery"])
         self.assertEqual(request.call_count, 1)
 
     def test_failed_older_attempt_blocks_newer_attempt(self):
@@ -101,11 +109,36 @@ class BridgeTests(unittest.TestCase):
         }
         with patch.object(bridge, "load_key", return_value="key"), \
              patch.object(bridge, "conversation", return_value={}), \
-             patch.object(bridge, "request_feedback", side_effect=RuntimeError("unavailable")) as request:
+             patch.object(bridge, "request_notebook", side_effect=RuntimeError("unavailable")) as request:
             with self.assertLogs("submission_bridge", level="ERROR"):
                 bridge.process_pending(self.db, config)
         self.assertEqual(request.call_count, 1)
         self.assertEqual(self.db.execute("SELECT sum(completed) FROM attempts").fetchone()[0], 0)
+
+    def test_partial_delivery_retry_does_not_replace_first_notebook_again(self):
+        name, _ = self.submission()
+        bridge.discover(self.db, str(self.inbound))
+        cells = [{"cell_type": "code", "source": "print(1)"}]
+        self.db.execute("UPDATE attempts SET notebooks = ? WHERE name = ?", (
+            json.dumps({"first.ipynb": cells, "second.ipynb": cells}), name,
+        ))
+        self.db.commit()
+        config = {
+            "assignment_path": "{assignment}",
+            "students": {self.account.pw_name: {"api_key_file": "key"}},
+            "models": {"Assignment1": "model"},
+        }
+        with patch.object(bridge, "load_key", return_value="key"), \
+             patch.object(bridge, "conversation", return_value={}), \
+             patch.object(bridge, "save_turn"), \
+             patch.object(bridge, "request_notebook", side_effect=[
+                 notebook_response("first"), RuntimeError("unavailable"), notebook_response("second")
+             ]), patch.object(bridge, "run_worker") as worker:
+            with self.assertLogs("submission_bridge", level="ERROR"):
+                bridge.process_pending(self.db, config)
+            bridge.process_pending(self.db, config)
+        self.assertEqual([call.args[1]["notebook"] for call in worker.call_args_list],
+                         ["first.ipynb", "second.ipynb"])
 
     def test_rejects_submission_and_destination_symlinks(self):
         _, path = self.submission()
@@ -116,11 +149,11 @@ class BridgeTests(unittest.TestCase):
         home.mkdir()
         (home / "linked").symlink_to(path, target_is_directory=True)
         with self.assertRaises(OSError):
-            file_worker.deliver(str(home), "linked", "work.ipynb", "attempt", "feedback")
+            file_worker.deliver(str(home), "linked", "work.ipynb", notebook_response())
 
     def test_rejects_traversal_in_destination(self):
         with self.assertRaises(ValueError):
-            file_worker.deliver(str(self.root), "../other", "work.ipynb", "attempt", "feedback")
+            file_worker.deliver(str(self.root), "../other", "work.ipynb", notebook_response())
 
     def test_refuses_to_replace_read_only_notebook(self):
         home = self.root / "home"
@@ -130,7 +163,30 @@ class BridgeTests(unittest.TestCase):
         notebook.write_text(nbformat.writes(nbformat.v4.new_notebook()), encoding="utf-8")
         notebook.chmod(0o444)
         with self.assertRaisesRegex(PermissionError, "read-only"):
-            file_worker.deliver(str(home), "Assignment1", "work.ipynb", "attempt", "feedback")
+            file_worker.deliver(str(home), "Assignment1", "work.ipynb", notebook_response())
+
+    def test_invalid_model_notebook_never_replaces_working_notebook(self):
+        home = self.root / "home"
+        target = home / "Assignment1"
+        target.mkdir(parents=True)
+        path = target / "work.ipynb"
+        original = notebook_response("student work")
+        path.write_text(original, encoding="utf-8")
+        for invalid in ("not JSON", '{"cells": []}', "```json\n" + original + "\n```"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid notebook"):
+                file_worker.deliver(str(home), "Assignment1", "work.ipynb", invalid)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_oversized_model_notebook_never_replaces_working_notebook(self):
+        home = self.root / "home"
+        target = home / "Assignment1"
+        target.mkdir(parents=True)
+        path = target / "work.ipynb"
+        original = notebook_response("student work")
+        path.write_text(original, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            file_worker.deliver(str(home), "Assignment1", "work.ipynb", "x" * 2_000_001)
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
 
     def test_only_one_bridge_can_process_a_database(self):
         database = str(self.root / "state.sqlite3")
@@ -150,6 +206,8 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(wake.wait(5))
 
     def test_request_contains_only_source_and_uses_configured_model(self):
+        response = notebook_response()
+
         class Response:
             status_code = 200
 
@@ -160,7 +218,7 @@ class BridgeTests(unittest.TestCase):
                 pass
 
             def iter_content(self, size):
-                yield b'{"choices":[{"message":{"content":"feedback"}}]}'
+                yield json.dumps({"choices": [{"message": {"content": response}}]}).encode()
 
         config = {
             "open_webui_url": "https://example.test",
@@ -169,13 +227,34 @@ class BridgeTests(unittest.TestCase):
         cells = [{"cell_type": "code", "source": "print(1)"}]
         chat = {"chat": {"history": {"messages": {}, "currentId": None}}}
         with patch.object(bridge.requests, "request", return_value=Response()) as post:
-            result = bridge.request_feedback(config, "secret", "Assignment1", "work.ipynb", cells, chat)
-        self.assertEqual(result, "feedback")
+            result = bridge.request_notebook(config, "secret", "Assignment1", cells, chat)
+        self.assertEqual(result, response)
         self.assertEqual(post.call_args.args[:2], ("POST", "https://example.test/api/chat/completions"))
         payload = post.call_args.kwargs["json"]
         self.assertEqual(payload["model"], "course-model")
-        self.assertEqual(json.loads(payload["messages"][1]["content"])["cells"], cells)
+        self.assertEqual(payload["messages"], [{"role": "user", "content": json.dumps({"cells": cells})}])
         self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
+    def test_invalid_model_response_is_not_saved_for_delivery(self):
+        name, _ = self.submission()
+        bridge.discover(self.db, str(self.inbound))
+        config = {
+            "assignment_path": "{assignment}",
+            "students": {self.account.pw_name: {"api_key_file": "key"}},
+            "models": {"Assignment1": "model"},
+        }
+        chat = {"id": "chat-a", "chat": {"history": {"messages": {}, "currentId": None}}}
+        with patch.object(bridge, "load_key", return_value="key"), \
+             patch.object(bridge, "conversation", return_value=chat), \
+             patch.object(bridge, "api_request", return_value={
+                 "choices": [{"message": {"content": '{"cells": []}'}}]
+             }), patch.object(bridge, "save_turn") as save, \
+             patch.object(bridge, "run_worker") as worker:
+            with self.assertLogs("submission_bridge", level="ERROR"):
+                bridge.process_pending(self.db, config)
+        self.assertEqual(self.db.execute("SELECT responses FROM attempts WHERE name = ?", (name,)).fetchone()[0], "{}")
+        save.assert_not_called()
+        worker.assert_not_called()
 
     def test_student_conversation_is_owned_and_reused(self):
         config = {"students": {"alice": {"user_id": "ow-alice"}, "bob": {"user_id": "ow-bob"}}}
@@ -238,7 +317,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(api.call_count, 1)
         messages = bridge.conversation_messages(chat)
         self.assertEqual([message["content"] for message in messages],
-                         ["old", json.dumps({"notebook": "work.ipynb", "cells": cells}), "feedback"])
+                         ["old", json.dumps({"cells": cells}), "feedback"])
 
     def test_retry_accepts_an_earlier_turn_in_the_current_conversation(self):
         chat = {"id": "chat-a", "user_id": "ow-alice", "chat": {"history": {
@@ -263,6 +342,32 @@ class BridgeTests(unittest.TestCase):
         db.execute("INSERT INTO attempts VALUES (0, ?)", ('{"work.ipynb": "old feedback"}',))
         with self.assertRaisesRegex(ValueError, "previous bridge"):
             bridge.initialize_database(db)
+
+    def test_upgrade_refuses_pending_markdown_feedback_even_with_conversations(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE attempts (completed INTEGER, responses TEXT)")
+        db.execute("CREATE TABLE conversations (student TEXT)")
+        db.execute("INSERT INTO attempts VALUES (0, ?)", ('{"work.ipynb": "old feedback"}',))
+        with self.assertRaisesRegex(ValueError, "previous bridge"):
+            bridge.initialize_database(db)
+
+    def test_upgrade_preserves_existing_attempts_and_conversations(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("""CREATE TABLE attempts (
+            name TEXT PRIMARY KEY, completed INTEGER, responses TEXT
+        )""")
+        db.execute("""CREATE TABLE conversations (
+            student TEXT, assignment TEXT, user_id TEXT, chat_id TEXT, key_digest TEXT,
+            PRIMARY KEY (student, assignment)
+        )""")
+        db.execute("INSERT INTO attempts VALUES ('pending', 0, '{}')")
+        db.execute("INSERT INTO conversations VALUES ('alice', 'Assignment1', 'user-a', 'chat-a', 'digest')")
+        bridge.initialize_database(db)
+        self.assertEqual(db.execute("SELECT delivered FROM attempts").fetchone()[0], "[]")
+        self.assertEqual(db.execute("SELECT chat_id FROM conversations").fetchone()[0], "chat-a")
+        bridge.initialize_database(db)
 
     def test_multi_student_chat_retry_and_follow_up(self):
         config = {
@@ -296,7 +401,7 @@ class BridgeTests(unittest.TestCase):
                 return chat
             if path == "/api/chat/completions":
                 completions.append((key, payload["messages"]))
-                return {"choices": [{"message": {"content": "feedback"}}]}
+                return {"choices": [{"message": {"content": notebook_response()}}]}
             chat = chats[path.rsplit("/", 1)[-1]]
             self.assertEqual(chat["user_id"], owner)
             if method == "POST":
@@ -327,7 +432,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(completions), 3)
         self.assertEqual(worker.call_count, 3)
         self.assertEqual(len(chats), 2)
-        self.assertIn("alice source", completions[-1][1][1]["content"])
+        self.assertIn("alice source", completions[-1][1][0]["content"])
         self.assertNotIn("bob source", json.dumps(completions[-1][1]))
         self.assertEqual(len(bridge.conversation_messages(chats["chat-ow-alice"])), 4)
 

@@ -15,6 +15,18 @@ MAX_NOTEBOOKS = 50
 MAX_SUBMISSION_BYTES = 10_000_000
 
 
+def validate_notebook(content):
+    if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_NOTEBOOK_BYTES:
+        raise ValueError("Model notebook is not text or exceeds the size limit")
+    try:
+        notebook = json.loads(content)
+        if not isinstance(notebook, dict) or notebook.get("nbformat") != 4:
+            raise ValueError("Expected a version 4 notebook object")
+        nbformat.validate(notebook)
+    except (ValueError, KeyError, TypeError, nbformat.validator.NotebookValidationError) as exc:
+        raise ValueError("Model returned invalid notebook JSON") from exc
+
+
 def safe_parts(value):
     path = PurePosixPath(value)
     if path.is_absolute() or not path.parts or any(p in (".", "..") for p in path.parts):
@@ -100,7 +112,9 @@ def snapshot(path, expected_timestamp):
         os.close(root)
 
 
-def deliver(home, assignment_path, notebook_path, attempt, feedback):
+def deliver(home, assignment_path, notebook_path, content):
+    validate_notebook(content)
+    data = content.encode("utf-8")
     parts = safe_parts(assignment_path) + safe_parts(notebook_path)
     directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -115,17 +129,10 @@ def deliver(home, assignment_path, notebook_path, attempt, feedback):
         if not original.st_mode & stat.S_IWUSR:
             raise PermissionError("Target notebook is read-only")
         raw = read_file(directory, name, MAX_NOTEBOOK_BYTES)
-        notebook = nbformat.reads(raw.decode("utf-8"), as_version=4)
-        nbformat.validate(notebook)
-        marker = {"attempt": attempt, "notebook": notebook_path}
-        if any(cell.metadata.get("submission_bridge") == marker for cell in notebook.cells):
+        if raw == data:
             return
-        cell = nbformat.v4.new_markdown_cell(feedback)
-        cell.metadata["submission_bridge"] = marker
-        notebook.cells.append(cell)
-        data = nbformat.writes(notebook).encode("utf-8")
         # /proc/self/fd keeps the temporary file in the same directory for atomic rename.
-        fd, temp_path = tempfile.mkstemp(prefix=".submission-feedback-", dir=f"/proc/self/fd/{directory}")
+        fd, temp_path = tempfile.mkstemp(prefix=".submission-notebook-", dir=f"/proc/self/fd/{directory}")
         temp_name = Path(temp_path).name
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -151,7 +158,7 @@ def main():
     elif request["operation"] == "deliver":
         deliver(
             request["home"], request["assignment_path"], request["notebook"],
-            request["attempt"], request["feedback"],
+            request["content"],
         )
     else:
         raise ValueError("Unknown file operation")

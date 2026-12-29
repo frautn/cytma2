@@ -333,12 +333,13 @@ yet, skip it). The architecture is:
 1. **Submission is via nbgrader's own "Assignment List" extension** —
    mature, already built, gives students real Fetch/Validate/Submit buttons
    with zero custom frontend work.
-2. **The bridge reviews submitted notebook source without executing it.**
-   It sends code and Markdown cells, but not saved outputs, to Open WebUI.
-   This is feedback, not a correctness check or a grade.
-3. **Feedback goes into the student's working notebook** as a Markdown cell.
-   Delivery writes the on-disk notebook even if it is open or has changed
-   since submission.
+2. **The bridge sends submitted notebook source without executing it.**
+   It sends code and Markdown cell sources, but not saved outputs or metadata,
+   to the assignment's Open WebUI model. This is not a correctness check or
+   a grade.
+3. **The model returns a complete notebook JSON object.** The bridge validates
+   it and replaces the student's working notebook, even if it is open or has
+   changed since submission.
 
 Because nbgrader's submission exchange is a **local filesystem concept**,
 and your LLM runs in Open WebUI on a **different domain**, the pipeline needs
@@ -357,7 +358,7 @@ student (Assignment List: Fetch → work → Validate → Submit)
    → [bridge: filesystem events + periodic recovery scans]
         - snapshots each completed attempt without executing it
         - sends notebook source to the assignment's Open WebUI model
-        - appends feedback to the student's working notebook
+        - replaces the student's working notebook with the model's notebook
 ```
 
 ### 9.1 Install nbgrader, scoped to what students need
@@ -476,17 +477,30 @@ Unlike `nbgrader collect`, it does not select only the latest version.
 An interrupted nbgrader submit can leave those files behind even if its
 subsequent cache copy fails; such an attempt can still be processed.
 
-Each notebook is sent separately to the configured model. Saved outputs are
-excluded, and the prompt states that the notebook was not executed. The
-bridge uses each student's Open WebUI key and maintains one saved conversation
-per student and assignment. It calls the completions API and separately saves
-each prompt and response in that conversation. Previous turns are included in
-later requests, so conversations grow and may eventually exceed the model's
-context limit or the bridge's 20 MB API response limit. Students need not log
-in to Open WebUI; feedback is delivered to their notebooks.
+Each notebook is sent separately as the JSON user message
+`{"cells":[{"cell_type":"code","source":"..."}]}`. Markdown cells use
+`"cell_type":"markdown"`; notebook and cell metadata, cell IDs, and saved
+outputs are excluded. The bridge adds **no system prompt**: configure the
+assignment model in Open WebUI to treat student content as untrusted, explain
+that it has not been executed, and return a **complete, valid nbformat 4
+notebook JSON object**, without Markdown fences or explanatory text. The
+returned notebook must include the fields required by the notebook format,
+such as notebook metadata and code-cell outputs (which may be empty). The
+response must be at most 2,000,000 UTF-8 bytes.
 
-The bridge retries failures, saves model responses before delivery, and marks
-feedback cells so a delivery retry does not append duplicates. Older queued
+The bridge uses each student's Open WebUI key and maintains one saved
+conversation per student and assignment. It reads the saved chat, sends its
+previous turns along with the new notebook to the completions API, and saves
+the new turn to the same chat ID. Previous turns can contain earlier notebook
+responses, and growing conversations may exceed the model's context limit
+or the bridge's 20 MB API response limit.
+
+The bridge validates the returned notebook before saving or delivering it.
+Invalid JSON, an invalid notebook, or an oversized response fails visibly and
+is retried without replacing the file. The bridge saves valid model responses
+before delivery and records each completed notebook delivery; retries reuse
+the response and skip recorded deliveries. A crash after replacement but
+before recording delivery can cause the file to be replaced again. Older queued
 attempts block newer attempts for the same student and assignment when they
 fail. A request that succeeds remotely but loses its response may be sent
 again; a lost response when creating a conversation can leave an unused empty
@@ -510,10 +524,14 @@ target editable working copies, not the tracked teaching materials. Missing
 notebooks, symlinks, permission errors, oversized submissions, and API errors
 are reported in the service logs and retried.
 
-The bridge reads the current on-disk notebook and atomically replaces it with
-a version containing feedback. Unsaved editor changes are not included, and
-a later Jupyter save can overwrite the feedback. Back up student work and
-tell students about this behavior before enabling the service.
+**Data-loss warning:** the bridge atomically replaces the current on-disk
+working notebook with the model's full response, even if the student edited
+it after submission. Because the model never receives the original metadata
+or outputs, the replacement can lose nbgrader grading metadata, cell IDs,
+outputs, and other notebook information. The bridge does not preserve them.
+Unsaved editor changes can also be lost, and a later Jupyter save can overwrite
+the replacement. Back up student work and tell students about this behavior
+before enabling the service.
 
 #### Install and configure
 
@@ -572,11 +590,11 @@ virtual environment, configuration, key, database, and their parent
 directories protected from student writes. Keys are read when processing
 each notebook, so replace a rotated key in its file before retrying.
 
-When upgrading from the shared-key bridge, finish pending responses with the
-old version first. The new bridge refuses to start if an existing pending
-attempt already contains a response from the old version. Back up the bridge
-database before upgrading; existing completed attempts are not added to the
-new conversations.
+When upgrading from the Markdown-feedback or shared-key bridge, finish pending
+responses with the old version first. The new bridge refuses to start if an
+existing pending attempt already contains a response from the old protocol.
+Back up the bridge database before upgrading; existing completed attempts are
+not reprocessed. Existing student/assignment conversations are reused.
 
 Create `/etc/systemd/system/nbgrader-submission-bridge.service`:
 
@@ -621,6 +639,22 @@ The bridge also processes pre-existing completed inbound submissions on
 startup. Test first with a dedicated test course and test account, and stop
 the service if logs show unexpected paths or errors. No notebook execution
 is involved.
+
+#### Updating
+
+After updating the repository, copy the changed Python files and restart the service. Run from the repository root:
+
+```bash
+sudo -A systemctl stop nbgrader-submission-bridge
+sudo -A install -o root -g root -m 644 submission_bridge/__init__.py submission_bridge/__main__.py submission_bridge/file_worker.py /opt/nbgrader-submission-bridge/submission_bridge/
+sudo -A systemctl start nbgrader-submission-bridge
+sudo -A systemctl status nbgrader-submission-bridge
+```
+
+If `requirements.txt` changed, rerun the `pip install -r` command **before starting** the service. You normally don’t need to recreate the virtual environment or directories.
+
+Check the update instructions for migrations or newly added files. I did **not** modify the bridge in my previous review.
+
 
 #### Future: execute submissions safely
 
