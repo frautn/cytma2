@@ -4,8 +4,7 @@ import json
 import os
 import stat
 import sys
-import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
 import nbformat
 
@@ -13,18 +12,6 @@ import nbformat
 MAX_NOTEBOOK_BYTES = 2_000_000
 MAX_NOTEBOOKS = 50
 MAX_SUBMISSION_BYTES = 10_000_000
-
-
-def validate_notebook(content):
-    if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_NOTEBOOK_BYTES:
-        raise ValueError("Model notebook is not text or exceeds the size limit")
-    try:
-        notebook = json.loads(content)
-        if not isinstance(notebook, dict) or notebook.get("nbformat") != 4:
-            raise ValueError("Expected a version 4 notebook object")
-        nbformat.validate(notebook)
-    except (ValueError, KeyError, TypeError, nbformat.validator.NotebookValidationError) as exc:
-        raise ValueError("Model returned invalid notebook JSON") from exc
 
 
 def safe_parts(value):
@@ -99,10 +86,7 @@ def snapshot(path, expected_timestamp):
                         raise ValueError("Submission exceeds notebook count or size limit")
                     notebook = nbformat.reads(raw.decode("utf-8"), as_version=4)
                     nbformat.validate(notebook)
-                    notebooks[relative] = [
-                        {"cell_type": cell.cell_type, "source": cell.source}
-                        for cell in notebook.cells if cell.cell_type in ("code", "markdown")
-                    ]
+                    notebooks[relative] = None
 
         visit(root, "")
         if not notebooks:
@@ -112,54 +96,11 @@ def snapshot(path, expected_timestamp):
         os.close(root)
 
 
-def deliver(home, assignment_path, notebook_path, content):
-    validate_notebook(content)
-    data = content.encode("utf-8")
-    parts = safe_parts(assignment_path) + safe_parts(notebook_path)
-    directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for part in parts[:-1]:
-            next_directory = open_directory(directory, part)
-            os.close(directory)
-            directory = next_directory
-        name = parts[-1]
-        original = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        if not stat.S_ISREG(original.st_mode) or original.st_uid != os.getuid():
-            raise ValueError("Target is not a student-owned regular file")
-        if not original.st_mode & stat.S_IWUSR:
-            raise PermissionError("Target notebook is read-only")
-        raw = read_file(directory, name, MAX_NOTEBOOK_BYTES)
-        if raw == data:
-            return
-        # /proc/self/fd keeps the temporary file in the same directory for atomic rename.
-        fd, temp_path = tempfile.mkstemp(prefix=".submission-notebook-", dir=f"/proc/self/fd/{directory}")
-        temp_name = Path(temp_path).name
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                os.fchmod(stream.fileno(), stat.S_IMODE(original.st_mode))
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp_name, name, src_dir_fd=directory, dst_dir_fd=directory)
-        finally:
-            try:
-                os.unlink(temp_name, dir_fd=directory)
-            except FileNotFoundError:
-                pass
-    finally:
-        os.close(directory)
-
-
 def main():
     request = json.load(sys.stdin)
     if request["operation"] == "snapshot":
         result = snapshot(request["path"], request["timestamp"])
         json.dump(result, sys.stdout)
-    elif request["operation"] == "deliver":
-        deliver(
-            request["home"], request["assignment_path"], request["notebook"],
-            request["content"],
-        )
     else:
         raise ValueError("Unknown file operation")
 

@@ -22,14 +22,15 @@ import requests
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from submission_bridge.file_worker import validate_notebook
+from submission_bridge.file_worker import safe_parts
 
 
 LOG = logging.getLogger("submission_bridge")
 WORKER = Path(__file__).with_name("file_worker.py")
 NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 NONCE = re.compile(r"^[A-Za-z0-9_-]{12}$")
-PROTOCOL_VERSION = "notebook-json-v1"
+PROTOCOL_VERSION = "openwebui-tools-v1"
+PREVIOUS_PROTOCOL = "notebook-json-v1"
 
 
 def load_config(path):
@@ -43,6 +44,8 @@ def load_config(path):
         raise ValueError("open_webui_url must be an HTTPS URL without credentials, query, or fragment")
     if not config["models"] or any(not NAME.fullmatch(k) or not v for k, v in config["models"].items()):
         raise ValueError("models must map assignment IDs to nonempty model IDs")
+    if not isinstance(config.get("tool_id"), str) or not NAME.fullmatch(config["tool_id"]):
+        raise ValueError("tool_id must identify the Open WebUI notebook tool")
     if config["assignment_path"].count("{assignment}") != 1:
         raise ValueError("assignment_path must contain {assignment} exactly once")
     if config.get("scan_seconds", 30) < 1:
@@ -139,11 +142,12 @@ def initialize_database(db):
     version = db.execute(
         "SELECT value FROM bridge_metadata WHERE key = 'protocol_version'"
     ).fetchone() if metadata else None
-    if version and version[0] != PROTOCOL_VERSION:
+    if version and version[0] not in (PREVIOUS_PROTOCOL, PROTOCOL_VERSION):
         raise ValueError("Unsupported bridge database protocol version")
-    if not version and attempts:
+    if (not version or version[0] == PREVIOUS_PROTOCOL) and attempts:
         if db.execute(
-            "SELECT 1 FROM attempts WHERE completed = 0 AND responses != '{}' LIMIT 1"
+            "SELECT 1 FROM attempts WHERE completed = 0 AND (responses != '{}' OR delivered != '[]') LIMIT 1"
+            if version else "SELECT 1 FROM attempts WHERE completed = 0 AND responses != '{}' LIMIT 1"
         ).fetchone():
             raise ValueError("Finish pending responses with the previous bridge before upgrading")
     db.execute("""
@@ -158,6 +162,8 @@ def initialize_database(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(attempts)")}
     if "delivered" not in columns:
         db.execute("ALTER TABLE attempts ADD COLUMN delivered TEXT NOT NULL DEFAULT '[]'")
+    if "inflight" not in columns:
+        db.execute("ALTER TABLE attempts ADD COLUMN inflight TEXT")
     db.execute("""
         CREATE TABLE IF NOT EXISTS conversations (
             student TEXT NOT NULL, assignment TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -166,7 +172,7 @@ def initialize_database(db):
     """)
     db.execute("CREATE TABLE IF NOT EXISTS bridge_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute(
-        "INSERT OR IGNORE INTO bridge_metadata (key, value) VALUES ('protocol_version', ?)",
+        "INSERT OR REPLACE INTO bridge_metadata (key, value) VALUES ('protocol_version', ?)",
         (PROTOCOL_VERSION,),
     )
     db.commit()
@@ -219,7 +225,7 @@ def api_request(config, key, method, path, payload=None):
     url = config["open_webui_url"].rstrip("/") + path
     with requests.request(
         method, url, headers={"Authorization": f"Bearer {key}"}, json=payload,
-        timeout=(10, 180), allow_redirects=False, stream=True,
+        timeout=(10, 600), allow_redirects=False, stream=True,
     ) as response:
         if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Open WebUI returned HTTP {response.status_code}")
@@ -303,84 +309,82 @@ def conversation_messages(chat):
     return result
 
 
-def notebook_message(cells):
-    return json.dumps({"cells": cells}, ensure_ascii=False)
+def notebook_message(assignment_path, notebook):
+    parts = safe_parts(assignment_path) + safe_parts(notebook)
+    if not parts[-1].endswith(".ipynb"):
+        raise ValueError("Expected a notebook path")
+    return json.dumps({"notebook": "/".join(parts)}, ensure_ascii=False)
 
 
-def request_notebook(config, key, assignment, cells, chat):
+def request_notebook(config, key, assignment, content, chat):
     model = config["models"].get(assignment)
     if not model:
         raise ValueError(f"No Open WebUI model configured for assignment {assignment}")
+    user_id = str(uuid.uuid4())
+    assistant_id = str(uuid.uuid4())
+    parent = chat["chat"]["history"]["currentId"]
+    user_message = {
+        "id": user_id, "parentId": parent, "childrenIds": [assistant_id],
+        "role": "user", "content": content, "timestamp": int(time.time()), "models": [model],
+    }
     payload = {
         "model": model,
-        "messages": [
-            *conversation_messages(chat),
-            {"role": "user", "content": notebook_message(cells)},
-        ],
-        "stream": False,
+        "messages": [*conversation_messages(chat), {"role": "user", "content": content}],
+        "chat_id": chat["id"], "parent_id": parent, "user_message": user_message,
+        "id": assistant_id, "tool_ids": [config["tool_id"]],
+        "params": {"function_calling": "native", "tool_approval_mode": "full"},
+        "stream": True,
     }
-    result = api_request(config, key, "POST", "/api/chat/completions", payload)
-    content = result["choices"][0]["message"]["content"]
-    validate_notebook(content)
-    return content
+    api_request(config, key, "POST", "/api/chat/completions", payload)
+    saved = api_request(config, key, "GET", f"/api/v1/chats/{chat['id']}")
+    messages = saved["chat"]["history"]["messages"]
+    user = messages[user_id]
+    reply = messages[assistant_id]
+    if (saved["id"] != chat["id"] or saved["user_id"] != chat["user_id"]
+            or user.get("role") != "user" or user.get("content") != content or user.get("parentId") != parent
+            or reply.get("parentId") != user_id or reply.get("role") != "assistant"
+            or reply.get("done") is not True or reply.get("error")):
+        raise ValueError("Open WebUI did not complete the expected chat turn")
+    response = reply.get("content")
+    if not isinstance(response, str) or response.strip() != "[BRIDGE_SUCCESS]":
+        raise ValueError("Model did not return [BRIDGE_SUCCESS]; manual review required")
+    return response
 
 
-def save_turn(config, key, chat, attempt, notebook, cells, updated_notebook, model):
-    history = chat["chat"]["history"]
-    messages = history["messages"]
-    turn_id = json.dumps([attempt, notebook], ensure_ascii=False)
-    user_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "submission-bridge-user:" + turn_id))
-    assistant_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "submission-bridge-assistant:" + turn_id))
-    content = notebook_message(cells)
-    if user_id in messages or assistant_id in messages:
-        if (user_id not in messages or assistant_id not in messages
-                or messages[user_id].get("content") != content
-                or messages[assistant_id].get("content") != updated_notebook
-                or messages[user_id].get("role") != "user"
-                or messages[assistant_id].get("role") != "assistant"
-                or messages[assistant_id].get("parentId") != user_id):
-            raise ValueError("Saved Open WebUI chat turn does not match submission")
-        current = history["currentId"]
-        seen = set()
-        while current is not None and current != assistant_id:
-            if current in seen:
-                raise ValueError("Open WebUI chat contains a message cycle")
-            seen.add(current)
-            current = messages[current]["parentId"]
-        if current != assistant_id:
-            raise ValueError("Saved Open WebUI chat turn is not in the current conversation")
-        return
-    timestamp = int(time.time())
-    parent = history["currentId"]
-    turn = {
-        user_id: {"id": user_id, "parentId": parent, "childrenIds": [assistant_id],
-                  "role": "user", "content": content, "timestamp": timestamp, "models": [model]},
-        assistant_id: {"id": assistant_id, "parentId": user_id, "childrenIds": [],
-                       "role": "assistant", "content": updated_notebook, "timestamp": timestamp,
-                       "model": model, "done": True},
-    }
-    saved = api_request(config, key, "POST", f"/api/v1/chats/{chat['id']}", {
-        "chat": {"history": {"currentId": assistant_id, "messages": turn}}
-    })
-    saved_messages = saved["chat"]["history"]["messages"]
-    if (saved["user_id"] != chat["user_id"] or saved["id"] != chat["id"]
-            or saved["chat"]["history"]["currentId"] != assistant_id
-            or saved_messages[user_id]["content"] != content
-            or saved_messages[user_id]["parentId"] != parent
-            or saved_messages[assistant_id]["content"] != updated_notebook
-            or saved_messages[assistant_id]["parentId"] != user_id):
-        raise ValueError("Open WebUI did not save the expected chat turn")
+def resolve_inflight(db, name, resolution):
+    row = db.execute(
+        "SELECT inflight, delivered, responses FROM attempts WHERE name = ? AND completed = 0", (name,)
+    ).fetchone()
+    if not row or not row[0]:
+        raise ValueError("Attempt has no uncertain notebook operation")
+    notebook, delivered_json, responses_json = row
+    delivered = json.loads(delivered_json)
+    responses = json.loads(responses_json)
+    if resolution == "done":
+        if notebook not in delivered:
+            delivered.append(notebook)
+        responses[notebook] = "[MANUALLY_RESOLVED]"
+    elif resolution != "retry":
+        raise ValueError("Resolution must be done or retry")
+    db.execute("UPDATE attempts SET delivered = ?, responses = ?, inflight = NULL WHERE name = ?",
+               (json.dumps(delivered), json.dumps(responses), name))
+    db.commit()
+    LOG.warning("Manually resolved submission %s notebook %s as %s", name, notebook, resolution)
 
 
 def process_pending(db, config):
     blocked = set()
     rows = db.execute(
-        "SELECT name, student, assignment, uid, home, notebooks, responses, delivered FROM attempts "
+        "SELECT name, student, assignment, uid, home, notebooks, responses, delivered, inflight FROM attempts "
         "WHERE completed = 0 ORDER BY timestamp, name"
     ).fetchall()
-    for name, student, assignment, uid, home, notebooks_json, responses_json, delivered_json in rows:
+    for name, student, assignment, uid, home, notebooks_json, responses_json, delivered_json, inflight in rows:
         group = (student, assignment)
         if group in blocked:
+            continue
+        if inflight:
+            blocked.add(group)
+            LOG.error("Submission %s has an uncertain tool execution for %s; manual review required", name, inflight)
             continue
         try:
             account = student_account(student)
@@ -390,24 +394,23 @@ def process_pending(db, config):
             responses = json.loads(responses_json)
             delivered = json.loads(delivered_json)
             assignment_path = config["assignment_path"].replace("{assignment}", assignment)
-            for notebook, cells in notebooks.items():
+            for notebook in notebooks:
                 if notebook in delivered:
                     continue
                 details = config["students"][student]
                 key = load_key(details["api_key_file"])
                 chat = conversation(db, config, key, student, assignment)
                 if notebook not in responses:
-                    responses[notebook] = request_notebook(config, key, assignment, cells, chat)
-                    db.execute("UPDATE attempts SET responses = ? WHERE name = ?", (json.dumps(responses), name))
+                    content = notebook_message(assignment_path, notebook)
+                    if not config["models"].get(assignment):
+                        raise ValueError(f"No Open WebUI model configured for assignment {assignment}")
+                    conversation_messages(chat)
+                    db.execute("UPDATE attempts SET inflight = ? WHERE name = ?", (notebook, name))
                     db.commit()
-                save_turn(config, key, chat, name, notebook, cells, responses[notebook],
-                          config["models"][assignment])
-                run_worker(account, {
-                    "operation": "deliver", "home": home, "assignment_path": assignment_path,
-                    "notebook": notebook, "content": responses[notebook],
-                })
+                    responses[notebook] = request_notebook(config, key, assignment, content, chat)
                 delivered.append(notebook)
-                db.execute("UPDATE attempts SET delivered = ? WHERE name = ?", (json.dumps(delivered), name))
+                db.execute("UPDATE attempts SET responses = ?, delivered = ?, inflight = NULL WHERE name = ?",
+                           (json.dumps(responses), json.dumps(delivered), name))
                 db.commit()
             db.execute("UPDATE attempts SET completed = 1 WHERE name = ?", (name,))
             db.commit()
@@ -415,7 +418,11 @@ def process_pending(db, config):
         except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError,
                 requests.RequestException, subprocess.SubprocessError) as exc:
             blocked.add(group)
-            LOG.error("Submission %s failed; will retry: %s", name, exc)
+            pending = db.execute("SELECT inflight FROM attempts WHERE name = ?", (name,)).fetchone()
+            if pending and pending[0]:
+                LOG.error("Submission %s failed; manual review required: %s", name, exc)
+            else:
+                LOG.error("Submission %s failed; will retry: %s", name, exc)
 
 
 class WakeOnEvent(FileSystemEventHandler):
@@ -438,7 +445,11 @@ class WakeOnEvent(FileSystemEventHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="Root-owned JSON configuration")
+    parser.add_argument("--resolve-attempt", help="Resolve a manually reviewed, uncertain attempt")
+    parser.add_argument("--resolution", choices=("done", "retry"), help="Resolution for the uncertain notebook")
     args = parser.parse_args()
+    if bool(args.resolve_attempt) != bool(args.resolution):
+        parser.error("--resolve-attempt and --resolution must be supplied together")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if os.geteuid() != 0:
         parser.error("The bridge must run as root so file operations can run as each student")
@@ -448,6 +459,13 @@ def main():
         raise ValueError("Invalid course ID or missing inbound directory")
     db = connect_database(config["database"])
     lock_fd = lock_database(config["database"])
+    if args.resolve_attempt:
+        try:
+            resolve_inflight(db, args.resolve_attempt, args.resolution)
+        finally:
+            db.close()
+            os.close(lock_fd)
+        return
     wake = threading.Event()
     observer = Observer()
     observer.schedule(WakeOnEvent(wake), str(inbound), recursive=True)

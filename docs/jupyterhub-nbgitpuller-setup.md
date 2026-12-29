@@ -328,37 +328,33 @@ notebook).
 
 ## 9. Submission bridge and Open WebUI feedback
 
-This replaces the earlier Hub-API-token design (if you haven't applied that
-yet, skip it). The architecture is:
+The architecture is:
 1. **Submission is via nbgrader's own "Assignment List" extension** —
    mature, already built, gives students real Fetch/Validate/Submit buttons
    with zero custom frontend work.
-2. **The bridge sends submitted notebook source without executing it.**
-   It sends code and Markdown cell sources, but not saved outputs or metadata,
-   to the assignment's Open WebUI model. This is not a correctness check or
-   a grade.
-3. **The model returns a complete notebook JSON object.** The bridge validates
-   it and replaces the student's working notebook, even if it is open or has
-   changed since submission.
+2. **The bridge sends only a notebook path** to the assignment's Open WebUI
+   model in the student's saved conversation.
+3. **An Open WebUI tool reads and updates the working notebook** through the
+   student's Jupyter Server Contents API. It does not execute the notebook.
 
 Because nbgrader's submission exchange is a **local filesystem concept**,
 and your LLM runs in Open WebUI on a **different domain**, the pipeline needs
-a local collection/delivery bridge and an HTTPS integration with Open WebUI.
-It does **not** need access to the student's running kernel.
+a local bridge and HTTPS in both directions. The tool starts the student's
+Jupyter server when necessary, but does **not** execute notebook cells.
 
-> **Implementation status:** the source-only bridge is in
-> [`submission_bridge/`](../submission_bridge/). It must be configured and
-> installed separately as described below. An isolated execution worker is
-> not implemented. Do not execute submissions until the safeguards in
-> Section 9.5 are in place.
+> The bridge and [`Open WebUI tool`](../openwebui/tool_jupyter_notebook.py)
+> must both be installed and configured. An isolated execution worker is not
+> implemented. Do not execute submissions until the safeguards in Section 9.5
+> are in place.
 
 ```
 student (Assignment List: Fetch → work → Validate → Submit)
    → nbgrader exchange (local filesystem, /srv/nbgrader/exchange)
    → [bridge: filesystem events + periodic recovery scans]
-        - snapshots each completed attempt without executing it
-        - sends notebook source to the assignment's Open WebUI model
-        - replaces the student's working notebook with the model's notebook
+        - records the notebook paths for each completed attempt
+        - sends each working notebook path to the assignment's Open WebUI model
+   → [Open WebUI tool: JupyterHub API + student's Contents API]
+        - reads notebook cells and writes feedback without executing code
 ```
 
 ### 9.1 Install nbgrader, scoped to what students need
@@ -467,50 +463,48 @@ From the JupyterLab command palette (`Ctrl+Shift+C`), students open
    nbgrader keeps every version; the bridge should track and process each
    new submission version.
 
-### 9.5 Source-only bridge and future execution
+### 9.5 Notebook tool bridge and future execution
 
 The bridge watches the course's `inbound/` directory and also rescans it
 periodically to recover missed events or work after a restart. It waits for
 nbgrader 0.9.6's completed `timestamp.txt` and `submission_secret.txt`
-files, then snapshots each submission into a private SQLite database.
+files, then records each submission's notebook paths in a private SQLite
+database. The bridge validates the submitted notebooks, but does not store
+their source for newly captured submissions.
 Unlike `nbgrader collect`, it does not select only the latest version.
 An interrupted nbgrader submit can leave those files behind even if its
 subsequent cache copy fails; such an attempt can still be processed.
 
-Each notebook is sent separately as the JSON user message
-`{"cells":[{"cell_type":"code","source":"..."}]}`. Markdown cells use
-`"cell_type":"markdown"`; notebook and cell metadata, cell IDs, and saved
-outputs are excluded. The bridge adds **no system prompt**: configure the
-assignment model in Open WebUI to treat student content as untrusted, explain
-that it has not been executed, and return a **complete, valid nbformat 4
-notebook JSON object**, without Markdown fences or explanatory text. The
-returned notebook must include the fields required by the notebook format,
-such as notebook metadata and code-cell outputs (which may be empty). The
-response must be at most 2,000,000 UTF-8 bytes.
+For each notebook, the only new user message is a path, e.g.
+`{"notebook":"Assignment1/work.ipynb"}`. Configure the model's instructions
+using [`system-prompt-generic.txt`](../openwebui/system-prompt-generic.txt).
+The bridge invokes the configured model and tool in the student's saved
+Open WebUI conversation for that assignment. Previous turns remain context.
+The model must respond exactly `[BRIDGE_SUCCESS]` after a successful tool
+save, or `[BRIDGE_ERROR]` on failure.
 
-The bridge uses each student's Open WebUI key and maintains one saved
-conversation per student and assignment. It reads the saved chat, sends its
-previous turns along with the new notebook to the completions API, and saves
-the new turn to the same chat ID. Previous turns can contain earlier notebook
-responses, and growing conversations may exceed the model's context limit
-or the bridge's 20 MB API response limit.
+The tool reads the student's **current working copy**, not the exchange
+snapshot. It returns code and Markdown source without cell outputs, replaces
+SVG and base64 image data in source with placeholders, and can insert cells
+and merge notebook or cell metadata. Other cells, metadata and outputs are
+preserved when saving. The server response and updated notebook are limited
+to 10 MB, and each returned cell source or added cell to 200 KB.
 
-The bridge validates the returned notebook before saving or delivering it.
-Invalid JSON, an invalid notebook, or an oversized response fails visibly and
-is retried without replacing the file. The bridge saves valid model responses
-before delivery and records each completed notebook delivery; retries reuse
-the response and skip recorded deliveries. A crash after replacement but
-before recording delivery can cause the file to be replaced again. Older queued
-attempts block newer attempts for the same student and assignment when they
-fail. A request that succeeds remotely but loses its response may be sent
-again; a lost response when creating a conversation can leave an unused empty
-chat. The bridge cannot recover a submission deleted before it was captured,
-and does not guarantee chronological delivery for attempts discovered late.
+The success tag is **model-reported**; it does not prove a tool ran. Before a
+model call the bridge records that it is in progress. If a call fails, has an
+ambiguous result, or the service stops before the result is recorded, it
+**does not retry automatically**: a tool may already have modified the file.
+The log reports that manual review is required, and older attempts block
+newer attempts for the same student and assignment. After reviewing the chat
+and working notebook, an administrator must reconcile the pending database
+record before resubmitting. A lost response when creating a conversation can
+leave an unused empty chat. The bridge cannot recover a submission deleted
+before capture or guarantee chronological delivery for late discoveries.
 
-Notebook source is stored in the student's Open WebUI chat and sent to any
-model provider it uses. Confirm that this is permitted by your course's
-privacy policy; student content and model responses are untrusted. Limit
-access to the database and logs.
+Notebook source is sent through Open WebUI to the model provider and may be
+stored in the chat's tool results. Confirm that this is permitted by your
+course's privacy policy; student content and model responses are untrusted.
+Limit access to the database and logs.
 
 The instructor stores assignment source files at
 `MecanicaAnaliticaComputacional/source/{assignment}/`, but nbgrader fetch
@@ -519,19 +513,16 @@ copies the assignment to each student's editable working copy at
 to `"{assignment}"`; the notebook paths appended to it must match the relative
 paths in the submission. Check this mapping for each course because nbgrader's
 fetch location depends on Jupyter's root directory. Section 5 locks
-Git-tracked course files; the bridge refuses read-only notebooks and must
+Git-tracked course files; the tool requires a writable notebook and must
 target editable working copies, not the tracked teaching materials. Missing
-notebooks, symlinks, permission errors, oversized submissions, and API errors
-are reported in the service logs and retried.
+notebooks, permission errors, oversized submissions, and API errors are
+reported in the service logs.
 
-**Data-loss warning:** the bridge atomically replaces the current on-disk
-working notebook with the model's full response, even if the student edited
-it after submission. Because the model never receives the original metadata
-or outputs, the replacement can lose nbgrader grading metadata, cell IDs,
-outputs, and other notebook information. The bridge does not preserve them.
-Unsaved editor changes can also be lost, and a later Jupyter save can overwrite
-the replacement. Back up student work and tell students about this behavior
-before enabling the service.
+**Data-loss warning:** the tool writes the current on-disk notebook without
+checking for concurrent edits. Unsaved editor changes can be lost, and a
+later Jupyter save can overwrite the tool's changes. Model-requested
+metadata changes can affect nbgrader. Back up student work and tell students
+not to edit during processing.
 
 #### Install and configure
 
@@ -576,6 +567,7 @@ source. Replace the example values:
       "api_key_file": "/etc/nbgrader-submission-bridge/keys/student1"
     }
   },
+  "tool_id": "student_notebook_feedback",
   "models": {"Assignment1": "YOUR-MODEL-ID"},
   "scan_seconds": 30
 }
@@ -583,18 +575,69 @@ source. Replace the example values:
 
 Use an HTTPS URL with a certificate trusted by the host. Add an explicit
 model mapping for every assignment and an account mapping for every student;
-missing mappings fail visibly. API-key endpoint restrictions, if enabled,
+set `tool_id` to the actual ID of the installed Open WebUI tool. The configured
+model and tool must be available to each student account. API-key endpoint restrictions, if enabled,
 must allow `/api/chat/completions` and `/api/v1/chats`. The
 database directory must be root-owned and mode `0700`. Keep the code,
 virtual environment, configuration, key, database, and their parent
 directories protected from student writes. Keys are read when processing
 each notebook, so replace a rotated key in its file before retrying.
 
-When upgrading from the Markdown-feedback or shared-key bridge, finish pending
-responses with the old version first. The new bridge refuses to start if an
-existing pending attempt already contains a response from the old protocol.
+When upgrading from the notebook-JSON, Markdown-feedback or shared-key bridge,
+finish pending responses with the old version first. The new bridge refuses
+to start if an existing pending attempt contains old responses or deliveries.
 Back up the bridge database before upgrading; existing completed attempts are
 not reprocessed. Existing student/assignment conversations are reused.
+
+#### Configure the Open WebUI tool
+
+1. On JupyterHub, create a service token and grant its service the JupyterHub
+   `servers` and `access:servers` scopes, restricted to the intended students
+   (for example `servers!user=STUDENT` and `access:servers!user=STUDENT`).
+   `servers` also allows stopping servers, and `access:servers` grants broad
+   access to each authorized user's server, not just notebooks. Review
+   JupyterHub RBAC and rotate the token if it is exposed.
+2. Mount the service token into the Open WebUI container as a private regular
+   file owned by the Open WebUI process user with mode `0600`. Never place
+   the token in model prompts, tool parameters, repository files, or logs.
+3. Install [`tool_jupyter_notebook.py`](../openwebui/tool_jupyter_notebook.py)
+   as an Open WebUI tool and enable it for the model and student accounts.
+   Set its administrator valves:
+   - `HUB_URL`: the JupyterHub HTTPS **origin**, e.g. `https://hub.example`.
+   - `TOKEN_FILE`: the mounted token's path inside the Open WebUI container.
+   - `USER_MAP`: a JSON object mapping Open WebUI **user IDs** to JupyterHub
+     usernames, for example `{"OPEN-WEBUI-USER-ID":"student1"}`.
+     Mappings must be unique and must agree with the bridge's student mapping.
+   - `ASSIGNMENTS`: a JSON array of allowed first-level assignment directory
+     names, e.g. `["Assignment1"]`.
+   - `START_TIMEOUT`: how long to wait for a server to start, in seconds.
+4. Configure the assignment model for native tool calling and provide the
+   instructions in [`system-prompt-generic.txt`](../openwebui/system-prompt-generic.txt).
+   The bridge requires Open WebUI's saved-chat streaming API and permissions
+   to invoke the tool without interactive approval.
+
+The tool derives the student from Open WebUI's authenticated `__user__`,
+and requires its notebook argument to match the JSON path in the current
+user message. This is an application-level restriction, not a file-scoped
+JupyterHub token. Open WebUI administrators and other code with access to
+the service token can access all servers covered by its scopes. Restrict
+tool access, protect Open WebUI, and test with dedicated accounts before use.
+
+If a log reports an uncertain operation, stop the service and inspect the
+student's chat and notebook. Back up the bridge database. If the operation
+completed, mark that notebook done; if it did not and it is safe to run
+again, choose retry instead. Use the exact attempt name from the log:
+
+```bash
+sudo -A systemctl stop nbgrader-submission-bridge.service
+sudo -A /opt/nbgrader-submission-bridge/venv/bin/python -m submission_bridge \
+  --config /etc/nbgrader-submission-bridge/config.json \
+  --resolve-attempt 'EXACT-ATTEMPT-NAME' --resolution done
+sudo -A systemctl start nbgrader-submission-bridge.service
+```
+
+Use `--resolution retry` instead of `done` **only after checking** that a
+repeated tool call cannot duplicate a write. It creates a new chat turn.
 
 Create `/etc/systemd/system/nbgrader-submission-bridge.service`:
 
@@ -618,7 +661,8 @@ WantedBy=multi-user.target
 
 The service runs as root to discover attempts and switch identity. It drops
 to the relevant student's UID and primary GID, with no supplementary groups
-or bridge credentials, for all submission reads and notebook writes. Each
+or bridge credentials, for submission reads. The Open WebUI tool performs
+working-notebook reads and writes through the student's Jupyter server. Each
 submission directory and notebook must be owned by that student. This
 assumes nbgrader student IDs are local Unix account names and that those
 accounts can access their exchange and working directories using their
@@ -653,7 +697,7 @@ sudo -A systemctl status nbgrader-submission-bridge
 
 If `requirements.txt` changed, rerun the `pip install -r` command **before starting** the service. You normally don’t need to recreate the virtual environment or directories.
 
-Check the update instructions for migrations or newly added files. I did **not** modify the bridge in my previous review.
+Check the update instructions for migrations or newly added files.
 
 
 #### Future: execute submissions safely
